@@ -1476,15 +1476,226 @@ void tesmio_compat_remove_services(PluginState* owner) {
     for (uint32_t i = w; i < g_tsm_service_count; ++i) rml_memset(&g_tsm_services[i], 0, sizeof(g_tsm_services[i])); g_tsm_service_count = w; owner->legacy_services_provided = 0;
 }
 
+// -----------------------------------------------------------------------------
+// Host VFS overlay (TesmioLoader fidelity)
+// -----------------------------------------------------------------------------
+// Plugins write under host->vfsRoot (rml\vfs). TesmioLoader redirects relative
+// CreateFile/fopen reads into that tree when the overlay file exists. RML used
+// to only publish vfsRoot, so game reads still hit disk. Install the same
+// relative-path overlay on the engine/exe import tables during prepare, before
+// legacy plugin Init, so API 4 plugins that rely on VFS work without rewriting
+// media_soviet on disk.
+
+static wchar_t g_tsm_vfs_root_w[RML_MAX_PATH] = {};
+static uint32_t g_tsm_vfs_hooks_ready = 0;
+
+typedef HANDLE (WINAPI* t_vfs_CreateFileA)(LPCSTR, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE);
+typedef HANDLE (WINAPI* t_vfs_CreateFileW)(LPCWSTR, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE);
+typedef HANDLE (WINAPI* t_vfs_CreateFile2)(LPCWSTR, DWORD, DWORD, DWORD, LPCVOID);
+typedef void* (__cdecl* t_vfs_fopen)(const char*, const char*);
+typedef int   (__cdecl* t_vfs_fopen_s)(void**, const char*, const char*);
+typedef void* (__cdecl* t_vfs_wfopen)(const wchar_t*, const wchar_t*);
+typedef int   (__cdecl* t_vfs_wfopen_s)(void**, const wchar_t*, const wchar_t*);
+
+static t_vfs_CreateFileA o_vfs_CreateFileA = 0;
+static t_vfs_CreateFileW o_vfs_CreateFileW = 0;
+static t_vfs_CreateFile2 o_vfs_CreateFile2 = 0;
+static t_vfs_fopen       o_vfs_fopen = 0;
+static t_vfs_fopen_s     o_vfs_fopen_s = 0;
+static t_vfs_wfopen      o_vfs_wfopen = 0;
+static t_vfs_wfopen_s    o_vfs_wfopen_s = 0;
+
+static int vfs_join_root_rel_a(const char* rel, char* out, size_t cap) {
+    if (!rel || !out || !cap || !g_tsm_vfs_root[0]) return 0;
+    size_t p = 0;
+    while (g_tsm_vfs_root[p] && p + 1 < cap) { out[p] = g_tsm_vfs_root[p]; ++p; }
+    if (p && out[p - 1] != '\\' && out[p - 1] != '/') {
+        if (p + 1 >= cap) return 0;
+        out[p++] = '\\';
+    }
+    size_t j = 0;
+    while (rel[j] && p + 1 < cap) out[p++] = rel[j++];
+    out[p] = 0;
+    return rel[j] == 0;
+}
+
+static int vfs_join_root_rel_w(const wchar_t* rel, wchar_t* out, size_t cap) {
+    if (!rel || !out || !cap || !g_tsm_vfs_root_w[0]) return 0;
+    return rml_join_path(out, cap, g_tsm_vfs_root_w, rel);
+}
+
+// TesmioLoader semantics: relative paths only; absolute/UNC left alone.
+static int vfs_resolve_a(const char* path, char* out, size_t n) {
+    if (!g_tsm_vfs_hooks_ready || !g_tsm_vfs_root[0] || !path || !path[0] || !out || !n) return 0;
+    if (path[1] == ':' || path[0] == '\\' || path[0] == '/') return 0;
+    if (path[0] == '.' && (path[1] == '/' || path[1] == '\\')) path += 2;
+
+    char rel[RML_MAX_PATH];
+    size_t i = 0;
+    for (; path[i] && i + 1 < sizeof(rel); ++i)
+        rel[i] = (path[i] == '/') ? '\\' : path[i];
+    rel[i] = 0;
+    if (!vfs_join_root_rel_a(rel, out, n)) return 0;
+
+    wchar_t wide[RML_MAX_PATH];
+    if (!MultiByteToWideChar(CP_UTF8, 0, out, -1, wide, RML_MAX_PATH) &&
+        !MultiByteToWideChar(0, 0, out, -1, wide, RML_MAX_PATH))
+        return 0;
+    DWORD a = GetFileAttributesW(wide);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static int vfs_resolve_w(const wchar_t* path, wchar_t* out, size_t n) {
+    if (!g_tsm_vfs_hooks_ready || !g_tsm_vfs_root_w[0] || !path || !path[0] || !out || !n) return 0;
+    if (path[1] == L':' || path[0] == L'\\' || path[0] == L'/') return 0;
+    if (path[0] == L'.' && (path[1] == L'/' || path[1] == L'\\')) path += 2;
+
+    wchar_t rel[RML_MAX_PATH];
+    size_t i = 0;
+    for (; path[i] && i + 1 < (sizeof(rel) / sizeof(rel[0])); ++i)
+        rel[i] = (path[i] == L'/') ? L'\\' : path[i];
+    rel[i] = 0;
+    if (!vfs_join_root_rel_w(rel, out, n)) return 0;
+    DWORD a = GetFileAttributesW(out);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static HANDLE WINAPI h_vfs_CreateFileA(LPCSTR path, DWORD access, DWORD share,
+                                       LPVOID sa, DWORD disp, DWORD flags, HANDLE tmpl) {
+    char over[RML_MAX_PATH * 2];
+    if (!(access & GENERIC_WRITE) && vfs_resolve_a(path, over, sizeof(over)) && o_vfs_CreateFileA)
+        return o_vfs_CreateFileA(over, access, share, sa, disp, flags, tmpl);
+    return o_vfs_CreateFileA(path, access, share, sa, disp, flags, tmpl);
+}
+
+static HANDLE WINAPI h_vfs_CreateFileW(LPCWSTR path, DWORD access, DWORD share,
+                                       LPVOID sa, DWORD disp, DWORD flags, HANDLE tmpl) {
+    wchar_t over[RML_MAX_PATH * 2];
+    if (!(access & GENERIC_WRITE) && vfs_resolve_w(path, over, RML_MAX_PATH * 2) && o_vfs_CreateFileW)
+        return o_vfs_CreateFileW(over, access, share, sa, disp, flags, tmpl);
+    return o_vfs_CreateFileW(path, access, share, sa, disp, flags, tmpl);
+}
+
+static HANDLE WINAPI h_vfs_CreateFile2(LPCWSTR path, DWORD access, DWORD share,
+                                       DWORD disp, LPCVOID ext) {
+    wchar_t over[RML_MAX_PATH * 2];
+    if (!(access & GENERIC_WRITE) && vfs_resolve_w(path, over, RML_MAX_PATH * 2) && o_vfs_CreateFile2)
+        return o_vfs_CreateFile2(over, access, share, disp, ext);
+    return o_vfs_CreateFile2(path, access, share, disp, ext);
+}
+
+static void* __cdecl h_vfs_fopen(const char* path, const char* mode) {
+    char over[RML_MAX_PATH * 2];
+    if (mode && mode[0] == 'r' && vfs_resolve_a(path, over, sizeof(over)) && o_vfs_fopen)
+        return o_vfs_fopen(over, mode);
+    return o_vfs_fopen(path, mode);
+}
+
+static int __cdecl h_vfs_fopen_s(void** f, const char* path, const char* mode) {
+    char over[RML_MAX_PATH * 2];
+    if (mode && mode[0] == 'r' && vfs_resolve_a(path, over, sizeof(over)) && o_vfs_fopen_s)
+        return o_vfs_fopen_s(f, over, mode);
+    return o_vfs_fopen_s(f, path, mode);
+}
+
+static void* __cdecl h_vfs_wfopen(const wchar_t* path, const wchar_t* mode) {
+    wchar_t over[RML_MAX_PATH * 2];
+    if (mode && mode[0] == L'r' && vfs_resolve_w(path, over, RML_MAX_PATH * 2) && o_vfs_wfopen)
+        return o_vfs_wfopen(over, mode);
+    return o_vfs_wfopen(path, mode);
+}
+
+static int __cdecl h_vfs_wfopen_s(void** f, const wchar_t* path, const wchar_t* mode) {
+    wchar_t over[RML_MAX_PATH * 2];
+    if (mode && mode[0] == L'r' && vfs_resolve_w(path, over, RML_MAX_PATH * 2) && o_vfs_wfopen_s)
+        return o_vfs_wfopen_s(f, over, mode);
+    return o_vfs_wfopen_s(f, path, mode);
+}
+
+// Host-owned IAT patch (not attributed to a Tesmio plugin). Plugins that later
+// call patchIat on the same slot chain through tsm_patch_iat and keep this
+// overlay under their returned "original".
+static int vfs_patch_iat_slot(void* module, const char* dll, const char* fn,
+                              void* detour, void** original_keep) {
+    void** slot = tsm_find_iat_slot(module, dll, fn);
+    if (!slot || !tsm_readable_ptr(slot, sizeof(void*))) return 0;
+    void* before = *slot;
+    DWORD old = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) return 0;
+    if (*slot != before) {
+        DWORD ignored = 0; VirtualProtect(slot, sizeof(void*), old, &ignored);
+        return 0;
+    }
+    *slot = detour;
+    DWORD ignored = 0;
+    if (!VirtualProtect(slot, sizeof(void*), old, &ignored)) {
+        *slot = before;
+        VirtualProtect(slot, sizeof(void*), old, &ignored);
+        return 0;
+    }
+    if (original_keep && !*original_keep) *original_keep = before;
+    return 1;
+}
+
+static void tesmio_compat_install_vfs_overlay(HMODULE exe, HMODULE engine) {
+    if (g_tsm_vfs_hooks_ready) return;
+    // Arm resolve checks before patching so the first redirected open works.
+    g_tsm_vfs_hooks_ready = 1;
+
+    const char* kStdio = "api-ms-win-crt-stdio-l1-1-0.dll";
+    uint32_t patched = 0;
+
+    if (engine) {
+        if (vfs_patch_iat_slot(engine, "KERNEL32.dll", "CreateFileA",
+                               (void*)h_vfs_CreateFileA, (void**)&o_vfs_CreateFileA))
+            ++patched;
+        vfs_patch_iat_slot(engine, "KERNEL32.dll", "CreateFile2",
+                           (void*)h_vfs_CreateFile2, (void**)&o_vfs_CreateFile2);
+        if (vfs_patch_iat_slot(engine, kStdio, "fopen",
+                               (void*)h_vfs_fopen, (void**)&o_vfs_fopen))
+            ++patched;
+        vfs_patch_iat_slot(engine, kStdio, "fopen_s",
+                           (void*)h_vfs_fopen_s, (void**)&o_vfs_fopen_s);
+        vfs_patch_iat_slot(engine, kStdio, "_wfopen",
+                           (void*)h_vfs_wfopen, (void**)&o_vfs_wfopen);
+    }
+    if (exe) {
+        if (vfs_patch_iat_slot(exe, "KERNEL32.dll", "CreateFileW",
+                               (void*)h_vfs_CreateFileW, (void**)&o_vfs_CreateFileW))
+            ++patched;
+        if (vfs_patch_iat_slot(exe, kStdio, "fopen",
+                               (void*)h_vfs_fopen, (void**)&o_vfs_fopen))
+            ++patched;
+        vfs_patch_iat_slot(exe, kStdio, "fopen_s",
+                           (void*)h_vfs_fopen_s, (void**)&o_vfs_fopen_s);
+        vfs_patch_iat_slot(exe, kStdio, "_wfopen",
+                           (void*)h_vfs_wfopen, (void**)&o_vfs_wfopen);
+        vfs_patch_iat_slot(exe, kStdio, "_wfopen_s",
+                           (void*)h_vfs_wfopen_s, (void**)&o_vfs_wfopen_s);
+    }
+
+    if (!o_vfs_CreateFileA && !o_vfs_CreateFileW && !o_vfs_fopen) {
+        g_tsm_vfs_hooks_ready = 0;
+        log_write(RML_LOG_WARN, "TesmioCompat",
+                  "VFS overlay hooks could not be installed; host->vfsRoot remains write-only for this session.");
+        return;
+    }
+    log_u32(RML_LOG_INFO, "TesmioCompat",
+            "Tesmio-compatible VFS read overlay armed on CreateFile/fopen IAT slots; primary hooks: ",
+            patched);
+    log_write(RML_LOG_INFO, "TesmioCompat",
+              "Relative media_soviet reads resolve into rml\\vfs when the overlay file exists (absolute paths unchanged).");
+}
+
 int tesmio_compat_prepare(void) {
     if (g_tsm_ready) return 1;
     if (!rml_join_path(g_tsm_base_dir_w, RML_MAX_PATH, g_root_path, L"rml")) return 0;
     if (!rml_join_path(g_tsm_plugin_dir_w, RML_MAX_PATH, g_tsm_base_dir_w, L"plugins")) return 0;
-    wchar_t vfs_w[RML_MAX_PATH]; if (!rml_join_path(vfs_w, RML_MAX_PATH, g_tsm_base_dir_w, L"vfs")) return 0;
-    CreateDirectoryW(g_tsm_base_dir_w, 0); CreateDirectoryW(g_tsm_plugin_dir_w, 0); CreateDirectoryW(vfs_w, 0);
+    if (!rml_join_path(g_tsm_vfs_root_w, RML_MAX_PATH, g_tsm_base_dir_w, L"vfs")) return 0;
+    CreateDirectoryW(g_tsm_base_dir_w, 0); CreateDirectoryW(g_tsm_plugin_dir_w, 0); CreateDirectoryW(g_tsm_vfs_root_w, 0);
     if (!rml_utf16_to_utf8(g_tsm_base_dir_w, g_tsm_base_dir, (int)sizeof(g_tsm_base_dir)) ||
         !rml_utf16_to_utf8(g_tsm_plugin_dir_w, g_tsm_plugin_dir, (int)sizeof(g_tsm_plugin_dir)) ||
-        !rml_utf16_to_utf8(vfs_w, g_tsm_vfs_root, (int)sizeof(g_tsm_vfs_root))) return 0;
+        !rml_utf16_to_utf8(g_tsm_vfs_root_w, g_tsm_vfs_root, (int)sizeof(g_tsm_vfs_root))) return 0;
 
     HMODULE exe = GetModuleHandleW(0); uint32_t exe_size = 0; if (!module_image_size(exe, &exe_size)) return 0;
     HMODULE engine = 0;
@@ -1498,6 +1709,10 @@ int tesmio_compat_prepare(void) {
     g_tsm_host.findIatSlot = tsm_find_iat_slot; g_tsm_host.patchIat = tsm_patch_iat; g_tsm_host.installInlineHook = tsm_install_inline_hook; g_tsm_host.allocNear = tsm_alloc_near;
     g_tsm_host.readablePtr = tsm_readable_ptr; g_tsm_host.faultFilter = tsm_fault_filter; g_tsm_host.configInt = tsm_config_int; g_tsm_host.configString = tsm_config_string;
     g_tsm_host.provide = tsm_provide; g_tsm_host.consume = tsm_consume; g_tsm_host.vfsRoot = g_tsm_vfs_root;
+
+    // Before plugin Init/Start so writes under vfsRoot are visible on subsequent game reads.
+    tesmio_compat_install_vfs_overlay(exe, engine);
+
     g_tsm_ready = 1;
     log_write(RML_LOG_INFO, "TesmioCompat", "Clean-room Tesmio API 4 compatibility host ready (accepts plugin API 3/4). Legacy hook requests are provenance-tracked by RML.");
     log_write(RML_LOG_INFO, "TesmioCompat", "Legacy readablePtr acceleration enabled: positive VirtualQuery regions cached per calling thread for up to 8 ms; Tesmio page-protection semantics preserved.");

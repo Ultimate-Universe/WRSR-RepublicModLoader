@@ -47,6 +47,19 @@ A plugin may alter a target without using the compatibility host. RML can adopt 
 
 Host-mediated IAT replacements use deterministic owner ordering. RML validates the current slot destination and refuses an unexpected target rather than silently overwriting it.
 
+## Virtual file system (`vfsRoot`)
+
+`TsmHost::vfsRoot` points at `rml\vfs` (created during TesmioCompat prepare). Tesmio API 4 plugins write overlay files under that root using paths such as `media_soviet\...`.
+
+During prepare, RML installs a TesmioLoader-compatible **read** overlay on the game/engine import tables:
+
+- engine: `CreateFileA`, `CreateFile2`, `fopen`, `fopen_s`, `_wfopen`
+- executable: `CreateFileW`, `fopen`, `fopen_s`, `_wfopen`, `_wfopen_s`
+
+Relative paths are rewritten to `vfsRoot\<normalized>` when that overlay file exists. Absolute and UNC paths are left unchanged. Write opens are not redirected.
+
+Plugins that later install their own CreateFile/fopen IAT hooks via `patchIat` chain on top of this host overlay and receive it as their continuation.
+
 ## Direct plugin changes
 
 Legacy plugins may patch executable pages through private code paths. Detailed diagnostics compare executable-page fingerprints around plugin lifecycle windows and distinguish host-managed changes from unmanaged plugin changes where possible. An unmanaged change is an observation, not automatically a failure.
